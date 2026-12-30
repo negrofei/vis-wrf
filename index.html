@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>WRF ARG 4K — visor</title>
+  <title>WRF Campos</title>
   <style>
     :root {
       --bg: #0e141b;
@@ -215,6 +215,10 @@
       border-color: var(--accent);
     }
 
+    .tabs button {
+      padding: 6px 12px;
+    }
+
     .search {
       position: relative;
       width: min(420px, 72vw);
@@ -373,7 +377,9 @@
     <a id="tab-campos" href="/">Campos</a>
     <a id="tab-regiones" href="/regiones">Regiones</a>
     <a id="tab-meteogramas" href="/meteogramas">Meteogramas</a>
+    <a id="tab-sondeo" href="/sondeo">Sondeo</a>
     <a id="tab-savipa" href="/savipa">SAVIPA</a>
+    <button type="button" id="clear-cache" aria-label="Borrar caché del visor">Borrar caché</button>
   </nav>
 
   <div id="view-campos">
@@ -504,6 +510,39 @@
     <div class="stage">
       <div class="status" id="met-status">Buscá por código OACI o por nombre.</div>
       <img id="met-frame" alt="Meteograma WRF" class="is-hidden">
+    </div>
+  </div>
+
+  <div id="view-sondeo" hidden>
+    <div class="controls">
+      <div class="group">
+        <span class="label">Estación</span>
+        <div class="search">
+          <input id="snd-station-q" type="search" placeholder="SABE o Aeroparque" autocomplete="off" aria-label="Buscar estación para sondeo">
+          <ul class="results" id="snd-station-results" hidden></ul>
+        </div>
+      </div>
+      <span class="chosen" id="snd-station-chosen"></span>
+      <div class="group">
+        <span class="label">Ciclo</span>
+        <div class="cycles" id="snd-cycles" role="group" aria-label="Ciclo del sondeo"></div>
+        <span class="label">UTC</span>
+      </div>
+      <div class="group nav">
+        <span class="label">Pronóstico</span>
+        <button type="button" id="snd-prev" aria-label="Hora anterior">◀</button>
+        <div class="hour-readout" id="snd-readout">—</div>
+        <button type="button" id="snd-next" aria-label="Hora siguiente">▶</button>
+        <input id="snd-hour" type="range" min="0" max="72" value="0" aria-label="Hora de pronóstico del sondeo">
+      </div>
+    </div>
+    <div class="cache-line">
+      <div id="snd-cache-label">Buscá por código OACI o por nombre.</div>
+      <div class="bar" aria-hidden="true"><span id="snd-cache-bar"></span></div>
+    </div>
+    <div class="stage">
+      <div class="status" id="snd-status">Buscá por código OACI o por nombre.</div>
+      <img id="snd-frame" alt="Sondeo WRF" class="is-hidden">
     </div>
   </div>
 
@@ -1174,6 +1213,292 @@
       }
     });
 
+    // === SONDEO VIEW ===
+    const sndCyclesEl = document.getElementById("snd-cycles");
+    const sndImg = document.getElementById("snd-frame");
+    const sndStatus = document.getElementById("snd-status");
+    const sndCacheLabel = document.getElementById("snd-cache-label");
+    const sndCacheBar = document.getElementById("snd-cache-bar");
+    const sndStationInput = document.getElementById("snd-station-q");
+    const sndStationResults = document.getElementById("snd-station-results");
+    const sndStationChosen = document.getElementById("snd-station-chosen");
+    const sndHourInput = document.getElementById("snd-hour");
+    const sndReadout = document.getElementById("snd-readout");
+    const sndPrevBtn = document.getElementById("snd-prev");
+    const sndNextBtn = document.getElementById("snd-next");
+
+    let sndStation = null;
+    let sndCycle = null;
+    let sndHour = null;
+    let sndHours = [];
+    let sndVigente = null;
+    let sndCycleInfo = [];
+    let sndSession = 0;
+    let sndRequest = 0;
+    let sndSearchTimer = 0;
+
+    function sndPad(value) {
+      return String(value).padStart(3, "0");
+    }
+
+    function sndMtime() {
+      const info = sndCycleInfo.find((item) => item.cycle === sndCycle);
+      return info && info.mtime ? info.mtime : "";
+    }
+
+    function sndLocalUrl(hourValue, version) {
+      const stamp = version ? `?v=${encodeURIComponent(version)}` : "";
+      return `/img/sounding/${sndStation.cipi}/${sndCycle}/${hourValue}${stamp}`;
+    }
+
+    function renderSndCycles() {
+      sndCyclesEl.innerHTML = "";
+      for (const id of CYCLES) {
+        const info = sndCycleInfo.find((item) => item.cycle === id);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.cycle = id;
+        button.setAttribute("aria-pressed", id === sndCycle ? "true" : "false");
+        button.innerHTML = `${id}<span class="badge">${id === sndVigente ? "vigente" : ""}</span>`;
+        if (info && !info.available) button.disabled = true;
+        sndCyclesEl.appendChild(button);
+      }
+    }
+
+    function renderSndProgress(job) {
+      const total = job.total || sndHours.length || 1;
+      const done = job.done || 0;
+      const pct = Math.round((done / total) * 100);
+      sndCacheBar.style.width = `${job.complete ? 100 : pct}%`;
+      if (job.error) {
+        sndCacheLabel.textContent = job.error;
+        return;
+      }
+      if (job.running && !job.mtime) {
+        sndCacheLabel.textContent = "Revisando cuál es el ciclo más nuevo…";
+        return;
+      }
+      const when = formatTime(job.mtime || sndMtime());
+      const published = when ? ` · publicado ${when}` : "";
+      if (job.complete) {
+        sndCacheLabel.textContent = `${total} imágenes en caché · ciclo ${sndCycle} UTC${published}`;
+        return;
+      }
+      sndCacheLabel.textContent = `Guardando imágenes ${done}/${total}${published}`;
+    }
+
+    function renderSondeo() {
+      if (!sndStation || sndCycle == null || sndHour == null) return;
+      const index = sndHours.indexOf(sndHour);
+      const token = ++sndRequest;
+      const version = sndMtime();
+      sndReadout.innerHTML = `F${sndPad(sndHour)}<small>hora ${sndHour}</small>`;
+      sndHourInput.min = String(sndHours[0] ?? 0);
+      sndHourInput.max = String(sndHours[sndHours.length - 1] ?? 72);
+      sndHourInput.value = String(sndHour);
+      sndPrevBtn.disabled = index <= 0;
+      sndNextBtn.disabled = index < 0 || index >= sndHours.length - 1;
+      subtitle.textContent = `${sndStation.name} · sondeo`;
+
+      const nextSrc = sndLocalUrl(sndHour, version);
+      const showing = sndImg.dataset.shown === "1";
+      if (!showing) {
+        sndStatus.className = "status";
+        sndStatus.textContent = "Cargando…";
+        sndStatus.hidden = false;
+      }
+      const preload = new Image();
+      preload.onload = () => {
+        if (token !== sndRequest) return;
+        sndImg.alt = `Sondeo ${sndStation.name}, ciclo ${sndCycle} UTC, F${sndPad(sndHour)}`;
+        sndImg.src = nextSrc;
+        sndImg.dataset.shown = "1";
+        sndImg.classList.remove("is-hidden");
+        sndStatus.hidden = true;
+      };
+      preload.onerror = () => {
+        if (token !== sndRequest) return;
+        if (!showing) sndImg.classList.add("is-hidden");
+        sndStatus.hidden = false;
+        sndStatus.className = "status error";
+        sndStatus.textContent = "No se pudo cargar este sondeo.";
+      };
+      preload.src = nextSrc;
+    }
+
+    function warmSondeo(version) {
+      for (const value of sndHours) {
+        const preload = new Image();
+        preload.src = sndLocalUrl(value, version);
+      }
+    }
+
+    async function followSndCache(token) {
+      const response = await fetch(`/api/sounding/cache?cipi=${sndStation.cipi}&cycle=${sndCycle}`, { method: "POST" });
+      if (!response.ok) throw new Error("No se pudo guardar el sondeo");
+      let job = await response.json();
+      while (token === sndSession) {
+        renderSndProgress(job);
+        if (job.complete) {
+          warmSondeo(job.mtime || sndMtime());
+          return;
+        }
+        if (job.error) return;
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        if (token !== sndSession) return;
+        const poll = await fetch(`/api/sounding/cache?cipi=${sndStation.cipi}&cycle=${sndCycle}`);
+        job = await poll.json();
+      }
+    }
+
+    async function openSondeoStation(station, keepCycle, keepHour) {
+      const token = ++sndSession;
+      sndStation = station;
+      subtitle.textContent = station.name;
+      sndStationChosen.textContent = [station.name, station.oaci, station.cipi].filter(Boolean).join(" · ");
+      sndStationResults.hidden = true;
+      const response = await fetch(`/api/sounding/status?cipi=${station.cipi}`);
+      if (!response.ok) throw new Error("No se pudo leer el ciclo del sondeo");
+      const status = await response.json();
+      if (token !== sndSession) return;
+      sndCycleInfo = status.cycles;
+      sndVigente = status.vigente;
+      sndHours = status.hours || [];
+      if (!keepCycle || !sndCycleInfo.some((item) => item.cycle === sndCycle && item.available)) {
+        sndCycle = status.vigente;
+      }
+      if (!keepHour || !sndHours.includes(sndHour)) sndHour = sndHours[0] ?? 0;
+      if (!sndCycle) {
+        sndCacheLabel.textContent = "No pude determinar el ciclo vigente. Revisá la VPN.";
+        sndStatus.className = "status error";
+        sndStatus.hidden = false;
+        sndStatus.textContent = "No hay un ciclo disponible.";
+        return;
+      }
+      renderSndCycles();
+      renderSondeo();
+      await followSndCache(token);
+    }
+
+    function rememberSondeoStation(station) {
+      const code = station.oaci || station.cipi;
+      const next = `/sondeo/${encodeURIComponent(code)}`;
+      if (location.pathname !== next) history.pushState({}, "", next);
+    }
+
+    async function searchSondeoStations(query) {
+      const response = await fetch(`/api/stations?q=${encodeURIComponent(query)}`);
+      const payload = await response.json();
+      sndStationResults.innerHTML = "";
+      if (!payload.stations.length) {
+        sndStationResults.hidden = true;
+        return;
+      }
+      for (const station of payload.stations) {
+        const item = document.createElement("li");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.innerHTML = `${station.name}<small>${[station.oaci, station.cipi].filter(Boolean).join(" · ")}</small>`;
+        button.addEventListener("click", () => {
+          sndStationInput.value = station.name;
+          rememberSondeoStation(station);
+          openSondeoStation(station, false, false).catch(showSndFailure);
+        });
+        item.appendChild(button);
+        sndStationResults.appendChild(item);
+      }
+      sndStationResults.hidden = false;
+    }
+
+    function showSndFailure(error) {
+      sndStatus.hidden = false;
+      sndStatus.className = "status error";
+      sndStatus.textContent = error.message || "No se pudo cargar el sondeo.";
+    }
+
+    async function initSondeo() {
+      subtitle.textContent = "Sondeo";
+      const code = decodeURIComponent(location.pathname.split("/").filter(Boolean)[1] || "");
+      if (!code) return;
+      const response = await fetch(`/api/stations/resolve?code=${encodeURIComponent(code)}`);
+      const station = await response.json();
+      if (!response.ok) throw new Error(station.error || "No encontré esa estación");
+      sndStationInput.value = station.name;
+      await openSondeoStation(station, false, false);
+    }
+
+    function sndStep(delta) {
+      const index = sndHours.indexOf(sndHour);
+      const next = sndHours[index + delta];
+      if (next === undefined) return;
+      sndHour = next;
+      renderSondeo();
+    }
+
+    sndStationInput.addEventListener("input", () => {
+      window.clearTimeout(sndSearchTimer);
+      const query = sndStationInput.value.trim();
+      if (query.length < 2) {
+        sndStationResults.hidden = true;
+        return;
+      }
+      sndSearchTimer = window.setTimeout(() => {
+        searchSondeoStations(query).catch(showSndFailure);
+      }, 180);
+    });
+
+    sndStationInput.addEventListener("keydown", async (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      const query = sndStationInput.value.trim();
+      if (query.length < 2) return;
+      const response = await fetch(`/api/stations/resolve?code=${encodeURIComponent(query)}`);
+      const station = await response.json();
+      if (!response.ok) {
+        showSndFailure(new Error(station.error || "No encontré esa estación"));
+        return;
+      }
+      rememberSondeoStation(station);
+      openSondeoStation(station, false, false).catch(showSndFailure);
+    });
+
+    sndCyclesEl.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-cycle]");
+      if (!button || button.disabled || !sndStation) return;
+      sndCycle = button.dataset.cycle;
+      renderSndCycles();
+      renderSondeo();
+      followSndCache(++sndSession).catch(showSndFailure);
+    });
+
+    sndPrevBtn.addEventListener("click", () => sndStep(-1));
+    sndNextBtn.addEventListener("click", () => sndStep(1));
+    sndHourInput.addEventListener("input", () => {
+      const value = Number(sndHourInput.value);
+      sndHour = sndHours.reduce((best, item) =>
+        Math.abs(item - value) < Math.abs(best - value) ? item : best
+      );
+      renderSondeo();
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (document.getElementById("view-sondeo").hidden) return;
+      if (event.target.closest("input, select, textarea")) return;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        sndStep(-1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        sndStep(1);
+      }
+    });
+
+    window.addEventListener("popstate", () => {
+      if (!document.getElementById("view-sondeo").hidden) {
+        initSondeo().catch(showSndFailure);
+      }
+    });
+
     // === REGIONES VIEW ===
     const regionSelectEl = document.getElementById("region-select");
     const regionFieldEl = document.getElementById("region-field");
@@ -1815,26 +2140,58 @@
       const path = location.pathname;
       if (path === "/regiones" || path.startsWith("/regiones/")) return "regiones";
       if (path === "/meteogramas" || path.startsWith("/meteogramas/")) return "meteogramas";
+      if (path === "/sondeo" || path.startsWith("/sondeo/")) return "sondeo";
       if (path === "/savipa" || path.startsWith("/savipa/")) return "savipa";
       return "campos";
     }
+
+    const VIEW_TITLES = {
+      campos: "WRF Campos",
+      regiones: "WRF Regiones",
+      meteogramas: "WRF Meteogramas",
+      sondeo: "WRF Sondeo",
+      savipa: "SAVIPA",
+    };
 
     function showView(view) {
       document.getElementById("view-campos").hidden = view !== "campos";
       document.getElementById("view-regiones").hidden = view !== "regiones";
       document.getElementById("view-meteogramas").hidden = view !== "meteogramas";
+      document.getElementById("view-sondeo").hidden = view !== "sondeo";
       document.getElementById("view-savipa").hidden = view !== "savipa";
       document.getElementById("tab-campos").classList.toggle("active", view === "campos");
       document.getElementById("tab-regiones").classList.toggle("active", view === "regiones");
       document.getElementById("tab-meteogramas").classList.toggle("active", view === "meteogramas");
+      document.getElementById("tab-sondeo").classList.toggle("active", view === "sondeo");
       document.getElementById("tab-savipa").classList.toggle("active", view === "savipa");
+      document.title = VIEW_TITLES[view] || "WRF Campos";
     }
+
+    const clearCacheBtn = document.getElementById("clear-cache");
+    clearCacheBtn.addEventListener("click", async () => {
+      clearCacheBtn.disabled = true;
+      clearCacheBtn.textContent = "Borrando…";
+      try {
+        if (window.caches) {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((key) => caches.delete(key)));
+        }
+        const response = await fetch("/api/cache/clear", { method: "POST", cache: "no-store" });
+        if (!response.ok) throw new Error("No se pudo borrar la caché");
+        location.reload();
+      } catch (error) {
+        clearCacheBtn.disabled = false;
+        clearCacheBtn.textContent = "Borrar caché";
+        window.alert(error.message || "No se pudo borrar la caché");
+      }
+    });
 
     const currentView = getCurrentView();
     showView(currentView);
 
     if (currentView === "regiones") initRegiones().catch(showRegionFailure);
     else if (currentView === "meteogramas") initMeteogramas().catch(showMetFailure);
+    else if (currentView === "sondeo") initSondeo().catch(showSndFailure);
     else if (currentView === "savipa") initSavipa().catch(showSavipaFailure);
     else init().catch(showFailure);
   </script>

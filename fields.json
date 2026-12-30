@@ -16,6 +16,14 @@
       "step": "hora"
     },
     {
+      "id": "gust10",
+      "name": "Ráfagas",
+      "product": "WRF_ARG4K.FCST_FIELD_GUST10_GUST10_U10_V10",
+      "hour_from": 0,
+      "hour_to": 72,
+      "step": "hora"
+    },
+    {
       "id": "q900",
       "name": "Humedad en 900hPa",
       "product": "WRF_ARG4K.FCST_FIELD_Q900_U900_V900",

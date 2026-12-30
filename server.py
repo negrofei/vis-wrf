@@ -29,6 +29,8 @@ CONFIG_PATH = ROOT / "fields.json"
 STATIONS_PATH = ROOT / "PInteres.dat"
 CACHE_DIR = ROOT / "cache"
 METEOGRAM_PRODUCT = "WRF_ARG4K.FCST_METEOGRAM"
+SOUNDING_PRODUCT = "WRF_ARG4K.FCST_SOUNDING"
+SOUNDING_HOURS = list(range(0, 73))
 CIPI_RE = re.compile(r"^[A-Z]{2}\d{2}$")
 SAVIPA_FIR_RE = re.compile(r"^[A-Z]{3}$")
 SAVIPA_FIELD_RE = re.compile(r"^(TURB|ICE)$")
@@ -47,6 +49,40 @@ _jobs = {}
 _jobs_lock = threading.Lock()
 _file_locks = {}
 _file_locks_guard = threading.Lock()
+_cache_epoch = 0
+_cache_epoch_lock = threading.Lock()
+
+
+def cache_epoch():
+    with _cache_epoch_lock:
+        return _cache_epoch
+
+
+def cache_job_stale(job):
+    return job.get("epoch") != cache_epoch()
+
+
+def clear_all_cache():
+    """Drop downloaded products and in-memory status so the next view refetches."""
+    global _cache_epoch
+    with _cache_epoch_lock:
+        _cache_epoch += 1
+    with _jobs_lock:
+        jobs = list(_jobs.values())
+        _jobs.clear()
+    for job in jobs:
+        job["running"] = False
+        job["complete"] = False
+        job["error"] = "Caché borrada"
+        ready = job.get("ready")
+        if ready:
+            ready.set()
+    with _status_lock:
+        _status_cache.clear()
+    if CACHE_DIR.exists():
+        shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return {"ok": True}
 
 
 def load_config():
@@ -385,6 +421,7 @@ def start_cache(config, field, cycle, domain):
             "total": len(field["hours"]),
             "mtime": None,
             "error": None,
+            "epoch": cache_epoch(),
             "ready": threading.Event(),
         }
         _jobs[key] = job
@@ -463,6 +500,8 @@ def _fill_cache(config, field, cycle, domain, job):
                     job["done"] += 1
                 if not ok:
                     failures += 1
+        if cache_job_stale(job):
+            return
         if failures:
             job["error"] = f"No se pudieron guardar {failures} imágenes"
             return
@@ -611,6 +650,7 @@ def start_meteogram_cache(config, cipi, cycle):
             "total": 1,
             "mtime": None,
             "error": None,
+            "epoch": cache_epoch(),
             "ready": threading.Event(),
         }
         _jobs[key] = job
@@ -654,6 +694,8 @@ def _fill_meteogram(config, cipi, cycle, job):
         with lock:
             if not path.exists() or path.stat().st_size == 0:
                 download(meteogram_url(config, cipi, cycle), path)
+        if cache_job_stale(job):
+            return
         write_json(meta_path, {"mtime": job["mtime"], "complete": True})
         job["done"] = 1
         job["complete"] = True
@@ -683,6 +725,192 @@ def meteogram_cycles(config, cipi):
     available = [cycle for cycle in cycles if cycle["available"]]
     vigente = max(available, key=lambda cycle: cycle["mtime"])["cycle"] if available else None
     payload = {"vigente": vigente, "cycles": cycles}
+    with _status_lock:
+        _status_cache[cache_key] = (now, payload)
+    return payload
+
+
+def sounding_url(config, cipi, cycle, hour):
+    return (
+        f"{config['base_url']}{SOUNDING_PRODUCT}_{cipi}.{cycle}UTC.F{int(hour):03d}.png"
+    )
+
+
+def sounding_cache_dir(cipi, cycle):
+    return CACHE_DIR / "sounding" / cipi / cycle
+
+
+def sounding_file(cipi, cycle, hour):
+    return sounding_cache_dir(cipi, cycle) / f"F{int(hour):03d}.png"
+
+
+def sounding_meta_file(cipi, cycle):
+    return sounding_cache_dir(cipi, cycle) / "meta.json"
+
+
+def sounding_key(cipi, cycle):
+    return ("sounding", cipi, cycle)
+
+
+def sounding_cache_is_fresh(cipi, cycle, mtime):
+    meta = read_json(sounding_meta_file(cipi, cycle))
+    if not meta or meta.get("mtime") != mtime or not meta.get("complete"):
+        return False
+    return all(sounding_file(cipi, cycle, hour).exists() for hour in SOUNDING_HOURS)
+
+
+def clear_sounding_images(cipi, cycle):
+    directory = sounding_cache_dir(cipi, cycle)
+    if not directory.exists():
+        return
+    for path in directory.glob("F*.png"):
+        path.unlink(missing_ok=True)
+
+
+def ensure_sounding_image(config, cipi, cycle, hour):
+    path = sounding_file(cipi, cycle, hour)
+    lock = file_lock(path)
+    with lock:
+        if path.exists() and path.stat().st_size > 0:
+            return path
+        download(sounding_url(config, cipi, cycle, hour), path)
+        return path
+
+
+def start_sounding_cache(config, cipi, cycle):
+    if cycle not in config["cycles"] or not CIPI_RE.match(cipi):
+        raise ValueError("Estación o ciclo desconocido")
+    key = sounding_key(cipi, cycle)
+    with _jobs_lock:
+        current = _jobs.get(key)
+        if current and current["running"]:
+            return job_snapshot(current)
+        job = {
+            "running": True,
+            "complete": False,
+            "done": 0,
+            "total": len(SOUNDING_HOURS),
+            "mtime": None,
+            "error": None,
+            "epoch": cache_epoch(),
+            "ready": threading.Event(),
+        }
+        _jobs[key] = job
+    threading.Thread(
+        target=_fill_sounding_cache,
+        args=(config, cipi, cycle, job),
+        daemon=True,
+    ).start()
+    return job_snapshot(job)
+
+
+def _fill_sounding_cache(config, cipi, cycle, job):
+    fresh = False
+    try:
+        sentinel = SOUNDING_HOURS[-1]
+        mtime = head_mtime(sounding_url(config, cipi, cycle, sentinel))
+        if mtime is None:
+            raise FileNotFoundError("El ciclo no tiene el último sondeo publicado")
+        job["mtime"] = mtime
+        fresh = sounding_cache_is_fresh(cipi, cycle, mtime)
+        if not fresh:
+            meta = read_json(sounding_meta_file(cipi, cycle))
+            if not meta or meta.get("mtime") != mtime:
+                clear_sounding_images(cipi, cycle)
+            write_json(sounding_meta_file(cipi, cycle), {"mtime": mtime, "complete": False})
+    except Exception as exc:
+        job["error"] = str(exc)
+        job["running"] = False
+        job["ready"].set()
+        return
+
+    job["ready"].set()
+    if fresh:
+        job["done"] = job["total"]
+        job["complete"] = True
+        job["running"] = False
+        return
+
+    def fetch(hour):
+        try:
+            ensure_sounding_image(config, cipi, cycle, hour)
+            return True
+        except Exception as exc:
+            print(f"cache sounding {cipi} {cycle} F{hour:03d}: {exc}", flush=True)
+            return False
+
+    try:
+        failures = 0
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for ok in pool.map(fetch, SOUNDING_HOURS):
+                with _jobs_lock:
+                    job["done"] += 1
+                if not ok:
+                    failures += 1
+        if cache_job_stale(job):
+            return
+        if failures:
+            job["error"] = f"No se pudieron guardar {failures} imágenes"
+            return
+        write_json(sounding_meta_file(cipi, cycle), {"mtime": job["mtime"], "complete": True})
+        job["complete"] = True
+        print(f"cache lista sounding {cipi} {cycle}UTC ({job['total']} imágenes)", flush=True)
+    finally:
+        job["running"] = False
+
+
+def probe_sounding_cycle(config, cipi, cycle):
+    last_error = None
+    last_url = None
+    field = {"hours": SOUNDING_HOURS}
+    for hour in sentinel_hours(field):
+        url = sounding_url(config, cipi, cycle, hour)
+        last_url = url
+        try:
+            mtime = head_mtime(url)
+        except Exception as exc:
+            last_error = str(exc)
+            continue
+        if mtime:
+            return {
+                "cycle": cycle,
+                "mtime": mtime,
+                "available": True,
+                "probe_url": url,
+                "probe_hour": hour,
+            }
+    payload = {
+        "cycle": cycle,
+        "mtime": None,
+        "available": False,
+        "probe_url": last_url,
+    }
+    if last_error:
+        payload["error"] = last_error
+    return payload
+
+
+def sounding_cycles(config, cipi):
+    now = time.monotonic()
+    cache_key = f"snd:{cipi}"
+    with _status_lock:
+        cached = _status_cache.get(cache_key)
+        if cached and now - cached[0] < STATUS_TTL_SECONDS:
+            return cached[1]
+
+    def one(cycle):
+        return probe_sounding_cycle(config, cipi, cycle)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        cycles = list(pool.map(one, config["cycles"]))
+    available = [cycle for cycle in cycles if cycle["available"]]
+    vigente = max(available, key=lambda cycle: cycle["mtime"])["cycle"] if available else None
+    payload = {
+        "vigente": vigente,
+        "cycles": cycles,
+        "hours": SOUNDING_HOURS,
+        "step": "hora",
+    }
     with _status_lock:
         _status_cache[cache_key] = (now, payload)
     return payload
@@ -809,6 +1037,7 @@ def start_region_cache(config, region, field, cycle):
             "total": len(field["hours"]),
             "mtime": None,
             "error": None,
+            "epoch": cache_epoch(),
             "ready": threading.Event(),
         }
         _jobs[key] = job
@@ -887,6 +1116,8 @@ def _fill_region_cache(config, region, field, cycle, job):
                     job["done"] += 1
                 if not ok:
                     failures += 1
+        if cache_job_stale(job):
+            return
         if failures:
             job["error"] = f"No se pudieron guardar {failures} imágenes"
             return
@@ -1119,6 +1350,7 @@ def start_savipa_cache(config, fir, field, force=False):
             "mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "error": None,
             "force": bool(force),
+            "epoch": cache_epoch(),
             "ready": threading.Event(),
         }
         _jobs[key] = job
@@ -1227,6 +1459,8 @@ def _fill_savipa_cache(config, fir, field, force, job):
                     job["done"] += 1
                 if not ok:
                     failures += 1
+        if cache_job_stale(job):
+            return
         if failures:
             job["error"] = f"No se pudieron guardar {failures} imágenes SAVIPA"
             return
@@ -1256,6 +1490,7 @@ class Handler(BaseHTTPRequestHandler):
         if (
             path in ("/", "/index.html", "/campos")
             or path == "/meteogramas" or path.startswith("/meteogramas/")
+            or path == "/sondeo" or path.startswith("/sondeo/")
             or path == "/regiones" or path.startswith("/regiones/")
             or path == "/savipa" or path.startswith("/savipa/")
         ):
@@ -1300,6 +1535,14 @@ class Handler(BaseHTTPRequestHandler):
             cycle = _one(query, "cycle")
             self._send_json(job_status(meteogram_key(cipi, cycle)))
             return
+        if path == "/api/sounding/status":
+            self._handle_sounding_status(query)
+            return
+        if path == "/api/sounding/cache":
+            cipi = _one(query, "cipi").upper()
+            cycle = _one(query, "cycle")
+            self._send_json(job_status(sounding_key(cipi, cycle)))
+            return
         if path == "/api/region/config":
             self._handle_region_config()
             return
@@ -1341,8 +1584,14 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/cache":
             self._handle_cache(query)
             return
+        if parsed.path == "/api/cache/clear":
+            self._handle_cache_clear()
+            return
         if parsed.path == "/api/meteogram/cache":
             self._handle_meteogram_cache(query)
+            return
+        if parsed.path == "/api/sounding/cache":
+            self._handle_sounding_cache(query)
             return
         if parsed.path == "/api/region/cache":
             self._handle_region_cache(query)
@@ -1392,6 +1641,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(start_cache(config, field, cycle, domain))
 
+    def _handle_cache_clear(self):
+        payload = clear_all_cache()
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Clear-Site-Data", '"cache"')
+        self.end_headers()
+        self.wfile.write(body)
+        print("caché del visor borrada", flush=True)
+
     def _handle_meteogram_status(self, query):
         config = load_config()
         cipi = _one(query, "cipi").upper()
@@ -1408,6 +1669,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400, "Estación o ciclo desconocido")
             return
         self._send_json(start_meteogram_cache(config, cipi, cycle))
+
+    def _handle_sounding_status(self, query):
+        config = load_config()
+        cipi = _one(query, "cipi").upper()
+        if not CIPI_RE.match(cipi):
+            self.send_error(400, "Estación desconocida")
+            return
+        self._send_json(sounding_cycles(config, cipi))
+
+    def _handle_sounding_cache(self, query):
+        config = load_config()
+        cipi = _one(query, "cipi").upper()
+        cycle = _one(query, "cycle")
+        if not CIPI_RE.match(cipi) or cycle not in config["cycles"]:
+            self.send_error(400, "Estación o ciclo desconocido")
+            return
+        self._send_json(start_sounding_cache(config, cipi, cycle))
 
     def _handle_region_config(self):
         config = load_config()
@@ -1549,6 +1827,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[1] == "meteogram":
             self._handle_meteogram_image(parts[2].upper(), parts[3])
             return
+        if len(parts) == 5 and parts[1] == "sounding":
+            self._handle_sounding_image(parts[2].upper(), parts[3], parts[4])
+            return
         if len(parts) == 6 and parts[1] == "region":
             self._handle_region_image(parts[2].upper(), parts[3], parts[4], parts[5])
             return
@@ -1686,6 +1967,38 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_file(path, "image/png")
 
+    def _handle_sounding_image(self, cipi, cycle, hour_text):
+        config = load_config()
+        try:
+            hour = int(hour_text)
+        except ValueError:
+            self.send_error(404)
+            return
+        if not CIPI_RE.match(cipi) or cycle not in config["cycles"] or hour not in SOUNDING_HOURS:
+            self.send_error(404)
+            return
+        path = sounding_file(cipi, cycle, hour)
+        key = sounding_key(cipi, cycle)
+        with _jobs_lock:
+            job = _jobs.get(key)
+            running = bool(job and job["running"])
+        if not running:
+            meta = read_json(sounding_meta_file(cipi, cycle))
+            if meta and meta.get("complete") and path.exists():
+                self._send_file(path, "image/png")
+                return
+            start_sounding_cache(config, cipi, cycle)
+        job = wait_job(key)
+        if job and job["error"] and not path.exists():
+            self.send_error(404, job["error"])
+            return
+        try:
+            image = ensure_sounding_image(config, cipi, cycle, hour)
+        except Exception:
+            self.send_error(404, "Sondeo no disponible")
+            return
+        self._send_file(image, "image/png")
+
     def _send_json(self, payload, status=200):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
@@ -1701,7 +2014,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         if content_type == "image/png":
-            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Cache-Control", "no-cache")
         else:
             self.send_header("Cache-Control", "no-store")
         self.end_headers()
